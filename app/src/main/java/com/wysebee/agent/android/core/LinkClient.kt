@@ -3,6 +3,7 @@ package com.wysebee.agent.android.core
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call as HttpCall
 import okhttp3.Callback
+import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -20,10 +21,20 @@ data class Call(val id: String, val op: String, val args: JSONObject)
 /** A refusal from the cloud: its status, its `code` and its English `detail`. */
 class CloudRefusal(val status: Int, val code: String?, message: String, val body: JSONObject = JSONObject()) : IOException(message)
 
-/** The Wysebee account a QR code was shown by: its name and email, either may be blank. */
+/** The Wysebee account that signed in on this phone: its name and email, either may be blank. */
 data class Account(val name: String, val email: String)
 
-/** The link protocol's HTTP calls: preview a QR code's offer, start, poll, result, unpair. */
+/** The person's tokens from the provider: the access token, and the ID token (who), if any. */
+data class Tokens(val accessToken: String, val idToken: String)
+
+/** A pairing offered to the person who signed in: its token, and how long it is good (s). */
+data class Offer(val token: String, val expiresIn: Int)
+
+/** A sign-in that has run out, or was refused: sign in again. */
+class SignedOut(message: String) : IOException(message)
+
+/** The link protocol's HTTP calls: start, poll, result, unpair; and signing in's: a JSON
+ *  document (the web config, the provider's discovery), the token, an offer, a claim. */
 class LinkClient(private val http: OkHttpClient) {
     sealed interface Poll {
         data class Pending(val expiresIn: Int) : Poll
@@ -37,25 +48,11 @@ class LinkClient(private val http: OkHttpClient) {
      *  was paired with at once (and no code). */
     data class Started(val id: String, val code: String, val expiresIn: Int, val agent: Pair<String, String>? = null)
 
-    /** Whose QR code [offer] is, before pairing with it: looking takes nothing.
-     *  Null when the cloud is older than this call; refused `offer_unknown` when it is no offer. */
-    suspend fun previewOffer(cloud: String, offer: String): Account? {
-        val o = try {
-            send(post("$cloud$PREFIX/offers/preview", JSONObject().put("offer", offer), null))
-        } catch (e: CloudRefusal) {
-            // A cloud without the call answers 404 or 405 with no code of ours.
-            if (e.code == null && (e.status == 404 || e.status == 405)) return null
-            throw e
-        }
-        val user = o.optJSONObject("user") ?: return null
-        return Account(user.optString("name").trim(), user.optString("email").trim())
-    }
-
-    suspend fun start(cloud: String, kind: String, name: String, secretHash: String, device: String, version: String, offer: String? = null, reconnect: Boolean = false): Started {
+    /** A pairing started: with a sign-in's [offer], paired at once; without, a code to type. */
+    suspend fun start(cloud: String, kind: String, name: String, secretHash: String, device: String, version: String, offer: String? = null): Started {
         val body = JSONObject().put("kind", kind).put("name", name).put("secret_hash", secretHash)
             .put("browser", device).put("extension_version", version)
         if (offer != null) body.put("offer", offer)
-        if (reconnect) body.put("reconnect", true)
         val o = send(post("$cloud$PREFIX/start", body, null))
         val agent = o.optJSONObject("agent")?.let { a -> a.optString("name").takeIf(String::isNotEmpty)?.let { it to a.optString("label").ifEmpty { it } } }
         return Started(o.getString("id"), if (o.isNull("code")) "" else o.optString("code"), o.optInt("expires_in", 600), agent)
@@ -112,6 +109,49 @@ class LinkClient(private val http: OkHttpClient) {
         } catch (e: CloudRefusal) {
             if (e.status != 401 && e.status != 404) throw e
         }
+    }
+
+    /** `GET` a JSON document: the cloud's web config, the provider's discovery. */
+    suspend fun getJson(url: String): JSONObject = send(Request.Builder().url(url).header("Accept", "application/json").get().build())
+
+    /** The code and its PKCE verifier, for the person's tokens (`POST <token endpoint>`). */
+    suspend fun token(endpoint: String, clientId: String, code: String, verifier: String, redirectUri: String): Tokens {
+        val form = FormBody.Builder().add("grant_type", "authorization_code").add("client_id", clientId)
+            .add("code", code).add("code_verifier", verifier).add("redirect_uri", redirectUri).build()
+        val o = try {
+            send(Request.Builder().url(endpoint).header("Accept", "application/json").post(form).build())
+        } catch (e: CloudRefusal) {
+            throw SignedOut("Signing in did not work. Try again.")
+        }
+        val access = o.optString("access_token").ifEmpty { throw SignedOut("Signing in did not work. Try again.") }
+        return Tokens(access, o.optString("id_token"))
+    }
+
+    /** A pairing offered to the person [token] is (none: an open self-hosted server's owner). */
+    suspend fun offer(cloud: String, token: String?): Offer {
+        val o = signedIn { send(post("$cloud$PREFIX/offers", JSONObject(), token)) }
+        val offer = o.optString("token").ifEmpty { throw IOException("Wysebee Cloud's answer could not be read.") }
+        return Offer(offer, o.optInt("expires_in", 600).takeIf { it > 0 } ?: 600)
+    }
+
+    /** Claims the pairing waiting with [code] as the person [token] is: `reconnect` (the agent
+     *  named [name], which keeps everything) and, when the person said so, `replace` (the device
+     *  holding it now is unpaired). The agent it was given to: its name and label. */
+    suspend fun claim(cloud: String, token: String?, code: String, name: String, replace: Boolean): Pair<String, String> {
+        val body = JSONObject().put("code", code).put("name", name).put("reconnect", true)
+        if (replace) body.put("replace", true)
+        val o = signedIn { send(post("$cloud$PREFIX/claim", body, token)) }
+        val a = o.optJSONObject("agent") ?: JSONObject()
+        val handle = a.optString("name").ifEmpty { throw IOException("Wysebee Cloud's answer could not be read.") }
+        return handle to a.optString("label").ifEmpty { handle }
+    }
+
+    /** A refusal of the person's token (401, 403) is [SignedOut]: sign in again. */
+    private suspend fun <T> signedIn(block: suspend () -> T): T = try {
+        block()
+    } catch (e: CloudRefusal) {
+        if (e.status == 401 || e.status == 403) throw SignedOut("Your sign-in has run out. Sign in again.")
+        throw e
     }
 
     private fun post(url: String, body: JSONObject, secret: String?): Request =

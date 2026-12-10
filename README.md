@@ -14,18 +14,16 @@ Android agent type answers pairing with "This Wysebee Cloud does not pair Androi
 
 1. Install the app and open it. Tap **Open accessibility settings** and turn on **Wysebee
    Agent** (Android asks you to confirm: it is what lets the app see and touch the screen).
-2. In Wysebee, open **Your devices › Pair a device › Android phone**: it shows a QR code and
-   the server it comes from. Tap **Scan QR code** on the phone and point it at the screen. The
-   phone shows that server and the Wysebee account that showed the code (its name and email),
-   so you can check it is yours; type a name for a new agent and tap **Pair**. That agent — and only
-   it — now operates this phone.
-3. Or type a name and tap **Pair with a code** instead: the phone shows a code (`XXXX-XXXX`)
-   to type in that dialog. It pairs with the server shown under **Server**
-   (`https://app.wysebee.com` unless you change it).
-4. Under **Apps the agent may operate**, tap **Add apps…**, tick the apps it may open, read and
+2. Type a name for this phone's agent and tap **Sign in** (or **Sign up** for a free account).
+   Your browser opens Wysebee's sign-in; once you are signed in, it hands you back to the app
+   and the phone is paired as a new agent — no code to type. That agent — and only it — now
+   operates this phone. A name that is already one of your agents is asked about: use it again
+   (it keeps its chats, settings and tools), move it here from another device, or type another.
+3. Under **Apps the agent may operate**, tap **Add apps…**, tick the apps it may open, read and
    touch, and tap **Add**. There is no "every app": each is chosen.
-5. Ask the agent to do something on the phone. **Let Wysebee operate this phone** pauses it;
-   turning the accessibility service off stops it at once; **Unpair** ends it.
+4. Ask the agent to do something on the phone. **Let Wysebee operate this phone** pauses it;
+   turning the accessibility service off stops it at once; **Sign out** ends it (the agent stays
+   in Wysebee: sign in with the same name to use it again).
 
 ## The security model
 
@@ -44,10 +42,10 @@ Android agent type answers pairing with "This Wysebee Cloud does not pair Androi
 - **The link's secret** (32 random bytes) is made on the phone and sealed with an Android
   Keystore key; the cloud keeps its SHA-256. It is sent only to the cloud the pairing was made
   with (no redirects followed).
-- **The server**, https only, is `https://app.wysebee.com` unless the person types another
-  under **Server** before pairing, or scans a QR code another Wysebee Cloud shows: the phone
-  pairs with the server the QR code names, after showing it (and saying so when it is not
-  Wysebee's own). A pairing keeps its server until it is unpaired.
+- **Signing in** happens in your browser (OpenID Connect with PKCE, no secret in the app). The
+  app keeps your access token in memory only, until the pairing is made, and remembers only
+  who signed in (name and email).
+- **The server** is `https://app.wysebee.com`, fixed when the app is built.
 - **What Wysebee Cloud sees**: each call's arguments and answer (screen text and screenshots of
   the allowed apps), kept until read, an hour at most.
 
@@ -57,8 +55,8 @@ JDK 17 and the Android SDK (`local.properties`' `sdk.dir`). Kotlin, Jetpack Comp
 module, Android 11+ (API 30: the accessibility screenshot and Enter action need it).
 
 Two versions, each its own app (package, name, data, keys), so both can be on one phone side
-by side. Both start on `https://app.wysebee.com`; to try another Wysebee Cloud, scan the QR code
-it shows, or type its address under **Server**:
+by side. Both pair with `https://app.wysebee.com` (`DEFAULT_CLOUD_URL` in `app/build.gradle.kts`).
+Both catch the same sign-in callback: with both installed, Android may ask which app opens it.
 
 | Version | App name | Package |
 |---|---|---|
@@ -93,8 +91,7 @@ it works, so the app reads as off until the system binds it again.
 
 Wysebee Agent for Android is downloaded from [wysebee.com](https://www.wysebee.com/agents/android)
 as a signed APK, not from Google Play. People install it by allowing their browser to install
-unknown apps; Google Play Protect may ask them to confirm an app it has not seen. Scanning needs
-Google Play services, which fetches its QR code scanner the first time the app opens.
+unknown apps; Google Play Protect may ask them to confirm an app it has not seen.
 
 `scripts/build.sh release` makes a release build, signed only when the signing properties
 (`WYSEBEE_AGENT_ANDROID_STORE_FILE`, `_STORE_PASSWORD`, `_KEY_ALIAS`) are given as Gradle

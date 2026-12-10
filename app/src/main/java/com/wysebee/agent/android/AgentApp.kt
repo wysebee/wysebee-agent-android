@@ -1,6 +1,8 @@
 package com.wysebee.agent.android
 
 import android.app.Application
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import com.wysebee.agent.android.core.Agent
@@ -41,6 +43,9 @@ class AgentApp : Application() {
             deviceName = deviceName(),
             version = BuildConfig.VERSION_NAME,
             scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            // The provider's sign-in, in the phone's browser; it hands the answer back to
+            // MainActivity (the manifest's callback).
+            openUrl = { url -> startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) },
         )
         agent.start()
         serviceChanged()

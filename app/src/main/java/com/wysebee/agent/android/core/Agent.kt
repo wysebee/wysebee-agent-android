@@ -1,6 +1,7 @@
 package com.wysebee.agent.android.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -14,11 +15,15 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.IOException
 
-/** How long things take; tests make them short. */
-data class Timing(val wait: Int = 20, val backoff: List<Long> = listOf(2_000, 5_000, 15_000, 30_000))
+/** How long things take; tests make them short. [signIn]: how long the person has to sign in
+ *  in the browser (ms). */
+data class Timing(val wait: Int = 20, val backoff: List<Long> = listOf(2_000, 5_000, 15_000, 30_000), val signIn: Long = 10 * 60_000L)
 
 /** What the window shows. */
 data class Status(
@@ -26,18 +31,25 @@ data class Status(
     val connected: Boolean = false,
     val message: String? = null,
     val busy: Boolean = false,
-    /** A scanned QR code refused for a name taken by an agent this phone may be reconnected to. */
-    val reconnect: Reconnect? = null,
-    /** A QR code scanned, waiting for the agent's name: scan first, name after. */
-    val scanned: Scanned? = null,
+    /** Waiting for the person to sign in in the browser. */
+    val signingIn: Boolean = false,
+    /** A name refused as one of the person's agents already: the window asks what to do. */
+    val taken: Taken? = null,
+    /** This phone's server has no sign-in the app can do: pair with a code. */
+    val codeOnly: Boolean = false,
 )
 
-/** A pairing QR code scanned, the server it pairs with (the one that showed it), and the
- *  account that showed it — null when that server did not say. */
-data class Scanned(val qr: PairingQr, val cloud: String, val account: Account? = null)
+/** A name typed here that is one of the person's agents already: [reconnect] when no device is
+ *  on it now (it may be this phone again), [replace] when another device has it (giving it to
+ *  this phone unpairs that one). */
+data class Taken(val typed: String, val agentName: String, val agentLabel: String, val reconnect: Boolean, val replace: Boolean)
 
-/** The agent a scan may reconnect this phone to: one of its type with no phone now. */
-data class Reconnect(val typed: String, val qr: PairingQr, val agentName: String, val agentLabel: String, val cloud: String)
+/** A pairing offered to the person who signed in, kept in memory (never written) with their
+ *  access token until it is used or runs out. */
+private data class KeptOffer(val cloud: String, val token: String, val expiresAt: Long, val accessToken: String?, val account: Account?)
+
+/** A sentence for the person, ending what they asked for. */
+private class Say(message: String) : Exception(message)
 
 /**
  * The agent: pairs with Wysebee Cloud, keeps one long poll going, and answers each call with
@@ -50,18 +62,25 @@ class Agent(
     private val link: LinkClient,
     device: () -> Device?,
     private val own: String,
-    /** The server a phone pairs with unless the person chose another (BuildConfig.DEFAULT_CLOUD_URL). */
+    /** The server this build pairs with (BuildConfig.DEFAULT_CLOUD_URL). */
     val defaultCloud: String,
     private val deviceName: String,
     private val version: String,
     private val scope: CoroutineScope,
     private val timing: Timing = Timing(),
     private val now: () -> Long = System::currentTimeMillis,
+    /** Opens the provider's sign-in page in the phone's browser; throws when it cannot. */
+    private val openUrl: (String) -> Unit = {},
 ) {
     private val _status = MutableStateFlow(Status(store.load()))
     val status: StateFlow<Status> = _status.asStateFlow()
     private val kicks = MutableStateFlow(0)
     private val running = HashMap<String, Job>()
+    /** One pairing at a time: signing in, reconnecting, a code. */
+    private val pairing = Mutex()
+    @Volatile private var offer: KeptOffer? = null
+    /** The sign-in the browser will hand back: its `state`, and where the answer goes. */
+    @Volatile private var waiting: Pair<String, CompletableDeferred<SignIn.Back>>? = null
 
     val ops = Ops(device, { state.let { Policy(it.paused, it.allowed.map(AllowedApp::pkg).toSet(), it.systemUi) } }, own)
 
@@ -75,113 +94,119 @@ class Agent(
 
     // ---- what the person does in the window ----
 
-    /** The server to pair with, typed by the person: an https address. Returns an English error,
-     *  or null when kept. Only while this phone is neither paired nor pairing. */
-    fun setServer(typed: String): String? {
-        if (state.link != null || state.pending != null) return note("Unpair this phone before changing its server.")
-        val url = CloudAddress.normalize(typed) ?: return "Type the server's https address, such as $defaultCloud."
-        edit { it.copy(server = url.takeIf { u -> u != defaultCloud }) }
-        _status.update { it.copy(scanned = null, reconnect = null, message = null) }
-        return null
-    }
-
-    /** Back to this build's own server. */
-    fun resetServer() {
-        if (state.link == null && state.pending == null) edit { it.copy(server = null) }
-    }
-
-    /** Reads a scanned QR code (its text): the server it names (or, naming none, this phone's)
-     *  and the account that showed it, asked of that server (for the person to confirm
-     *  it is theirs), wait with it for the agent's name — see [pairScanned]. Nothing is paired
-     *  yet. Returns an English error, or null. */
-    suspend fun scan(text: String?): String? {
-        if (state.link != null || state.pending != null) return note("This phone is already pairing or paired.")
-        val qr = PairingQr.parse(text) ?: return note("That is not a Wysebee pairing QR code. In Wysebee, open Your devices › Pair a device › Android phone, and scan the code it shows.")
-        val cloud = if (qr.from == null) cloudUrl() else CloudAddress.normalize(qr.from)
-            ?: return note("This QR code names a server Wysebee Agent cannot pair with (${qr.from}): only https addresses.")
-        _status.update { it.copy(busy = true, scanned = null, reconnect = null, message = null) }
-        try {
-            val account = try {
-                link.previewOffer(cloud, qr.offer)
+    /** Signs in (or, [signUp], makes an account) in the phone's browser and pairs this phone as a
+     *  new agent called [typed] — no code. A name that is one of the person's agents already is
+     *  said in the status ([Status.taken]) and answers null: the person then uses that agent
+     *  ([reconnect]) or types another. A server whose sign-in the app cannot do says so
+     *  ([Status.codeOnly]): pair with a code ([startPairing]). Returns an English error, or null. */
+    suspend fun signIn(typed: String, signUp: Boolean = false): String? = said {
+        val name = checkedName(typed)
+        pairing.withLock {
+            if (state.link != null || state.pending != null) throw Say("This phone is already pairing or paired.")
+            _status.update { it.copy(taken = null, message = null) }
+            val cloud = cloudUrl()
+            val (first, kept) = offerFor(cloud, signUp)
+            var o = first
+            val started = try {
+                try {
+                    startWith(cloud, name, o)
+                } catch (e: CloudRefusal) {
+                    // An offer kept from a refused name may have run out meanwhile: sign in again.
+                    if (e.code != "offer_unknown" || !kept) throw e
+                    offer = null
+                    o = newOffer(cloud, signUp)
+                    startWith(cloud, name, o)
+                }
             } catch (e: CloudRefusal) {
-                return note(e.message)
-            } catch (e: IOException) {
-                return note("Wysebee Cloud (${CloudAddress.host(cloud)}) could not be reached: ${e.message ?: "no connection"}.")
+                takenOf(name, e)?.let { taken -> _status.update { it.copy(taken = taken) }; return@said null }
+                if (e.code == "offer_unknown") offer = null
+                if (e.code == "invalid_kind") throw Say("This Wysebee Cloud does not pair Android agents yet.")
+                throw e
             }
-            _status.update { it.copy(scanned = Scanned(qr, cloud, account)) }
-            return null
-        } finally {
-            _status.update { it.copy(busy = false) }
+            val agent = started.agent ?: run { secrets.clear(); throw Say("Wysebee Cloud's answer could not be read.") }
+            keepPaired(started.id, cloud, agent, o.account)
+            null
         }
     }
 
-    /** Pairs by the QR code scanned, with the server it names, under the name typed now: paired
-     *  at once, no code to type. Returns an English error, or null when paired. */
-    suspend fun pairScanned(typed: String): String? {
-        val s = _status.value.scanned ?: return note("Scan Wysebee's QR code first.")
-        return startPairing(typed, s.qr, cloud = s.cloud)
+    /** `/start` with [o]'s offer, under a new secret (forgotten again when the cloud says no). */
+    private suspend fun startWith(cloud: String, name: String, o: KeptOffer): LinkClient.Started {
+        val secret = keepNewSecret()
+        return try {
+            link.start(cloud, KIND, name, Secrets.sha256Hex(secret), deviceName, version, o.token)
+        } catch (e: Exception) {
+            secrets.clear()
+            throw e
+        }
     }
 
-    /** Forgets the QR code scanned. */
-    fun cancelScan() = _status.update { it.copy(scanned = null, reconnect = null, message = null) }
-
-    /** Reconnects this phone to the agent a scan's taken name named, with the same QR code. */
-    suspend fun reconnect(): String? {
-        val r = _status.value.reconnect ?: return note("There is no agent to reconnect to: scan the QR code again.")
-        return startPairing(r.typed, r.qr, reconnect = true, cloud = r.cloud)
-    }
-
-    /** Forgets the offer to reconnect: the person will type another name. */
-    fun declineReconnect() = _status.update { it.copy(reconnect = null, message = null) }
-
-    /** Returns an English error, or null when the code is showing (or, with [qr], paired). */
-    suspend fun startPairing(typed: String, qr: PairingQr? = null, reconnect: Boolean = false, cloud: String = cloudUrl()): String? {
-        val name = typed.trim()
-        if (name.isEmpty() || name.length > 60 || name.any { it == '\n' || it == '\r' }) return note("Type a name for the agent: one line, at most 60 characters.")
-        if (state.link != null || state.pending != null) return note("This phone is already pairing or paired.")
-        val secret = Secrets.newSecret()
-        _status.update { it.copy(busy = true, message = null, reconnect = null) }
-        try {
-            // Kept before the cloud hears of it: a phone that cannot keep it leaves no code waiting.
+    /** The person chose to use the agent their name is already ([Status.taken]): pair this phone
+     *  with it — it keeps its chats, settings and tools. A code is started here and claimed as
+     *  the signed-in person (their token, kept from the sign-in; signed in again if it has gone).
+     *  With [replace] (the person was told another device has it, and that continuing unpairs
+     *  that one), the cloud unpairs that device first. Returns an English error, or null. */
+    suspend fun reconnect(replace: Boolean = false): String? = said {
+        pairing.withLock {
+            // Pairing puts the name aside: a taken name means this phone is not paired.
+            val taken = _status.value.taken ?: throw Say("There is no agent to use: type a name and sign in.")
+            val cloud = cloudUrl()
+            val (o, _) = offerFor(cloud, false)
+            val secret = keepNewSecret()
             try {
-                secrets.set(secret)
+                val started = link.start(cloud, KIND, taken.typed, Secrets.sha256Hex(secret), deviceName, version)
+                if (started.code.isEmpty()) throw Say("Wysebee Cloud's answer could not be read.")
+                // Nobody polls that code if the claim fails: the cloud lets it run out.
+                val agent = link.claim(cloud, o.accessToken, started.code, taken.typed, replace)
+                keepPaired(started.id, cloud, agent, o.account)
+                null
             } catch (e: Exception) {
-                return note(KEEP_FAILED.format(e.message ?: e.javaClass.simpleName))
+                secrets.clear()
+                if (e is SignedOut) offer = null
+                if (e is CloudRefusal) takenOf(taken.typed, e)?.let { again -> _status.update { it.copy(taken = again) }; return@said null }
+                throw e
             }
+        }
+    }
+
+    /** The person will type another name instead of using the agent theirs is already. */
+    fun declineTaken() = _status.update { it.copy(taken = null, message = null) }
+
+    /** The browser handed [uri] back to the app: the sign-in's answer, if it is the one awaited.
+     *  True when it was. */
+    fun signInAnswer(uri: String): Boolean {
+        val (st, answer) = waiting ?: return false
+        val back = SignIn.codeOf(uri, st) ?: return false
+        return answer.complete(back)
+    }
+
+    /** Stops waiting for the person to sign in in the browser. */
+    fun cancelSignIn() {
+        waiting?.second?.complete(SignIn.Back.Cancelled)
+    }
+
+    /** Pairs with a code typed in Wysebee: for a server whose sign-in the app cannot do. Returns
+     *  an English error, or null when the code is showing. */
+    suspend fun startPairing(typed: String): String? = said {
+        val name = checkedName(typed)
+        pairing.withLock {
+            if (state.link != null || state.pending != null) throw Say("This phone is already pairing or paired.")
+            _status.update { it.copy(taken = null, message = null) }
+            val cloud = cloudUrl()
+            val secret = keepNewSecret()
             val started = try {
-                link.start(cloud, KIND, name, Secrets.sha256Hex(secret), deviceName, version, qr?.offer, reconnect)
-            } catch (e: CloudRefusal) {
-                secrets.clear()
-                val taken = e.body.optJSONObject("agent")
-                if (qr != null && e.code == "name_taken" && e.body.optBoolean("reconnect", false) && taken != null && taken.optString("name").isNotEmpty()) {
-                    // Taken by an agent of this kind with no phone now: this phone may be it again.
-                    val handle = taken.optString("name")
-                    val label = taken.optString("label").ifEmpty { handle }
-                    _status.update { it.copy(reconnect = Reconnect(name, qr, handle, label, cloud)) }
-                    return note("$label (@$handle) already has that name, and has no phone now. Reconnect this phone to it, keeping its settings — or type another name for a new agent.")
-                }
-                return note(if (e.code == "invalid_kind") "This Wysebee Cloud does not pair Android agents yet." else e.message)
-            } catch (e: IOException) {
-                secrets.clear()
-                return note("Wysebee Cloud (${CloudAddress.host(cloud)}) could not be reached: ${e.message ?: "no connection"}.")
-            }
-            try {
-                val agent = started.agent
-                if (agent != null) {
-                    // Paired at once by the QR code's offer. Its server is this phone's from now on.
-                    edit { it.copy(link = Link(started.id, cloud, agent.first, agent.second), paused = false, server = cloud.takeIf { c -> c != defaultCloud }) }
-                    _status.update { it.copy(message = null, scanned = null) }
-                    return null
-                }
-                edit { it.copy(pending = Pending(started.id, started.code, now() + started.expiresIn * 1000L, name, cloud)) }
-                _status.update { it.copy(scanned = null) }
+                link.start(cloud, KIND, name, Secrets.sha256Hex(secret), deviceName, version)
             } catch (e: Exception) {
                 secrets.clear()
-                return note(KEEP_FAILED.format(e.message ?: e.javaClass.simpleName))
+                if (e is CloudRefusal && e.code == "invalid_kind") throw Say("This Wysebee Cloud does not pair Android agents yet.")
+                throw e
             }
-            return null
-        } finally {
-            _status.update { it.copy(busy = false) }
+            try {
+                edit { it.copy(pending = Pending(started.id, started.code, now() + started.expiresIn * 1000L, name, cloud)) }
+            } catch (e: Exception) {
+                secrets.clear()
+                throw Say(KEEP_FAILED.format(e.message ?: e.javaClass.simpleName))
+            }
+            null
         }
     }
 
@@ -190,12 +215,129 @@ class Agent(
         edit { it.copy(pending = null) }
     }
 
-    /** Unpairs here and tells the cloud (best effort): the agent stays in Wysebee, without a phone. */
+    // ---- signing in ----
+
+    /** The offer to pair with: the one kept from this sign-in, else a new one (signing in). */
+    private suspend fun offerFor(cloud: String, signUp: Boolean): Pair<KeptOffer, Boolean> {
+        offer?.let { if (it.cloud == cloud && it.expiresAt > now() + 5_000) return it to true }
+        offer = null
+        return newOffer(cloud, signUp) to false
+    }
+
+    /** A pairing offered to whoever signs in now (or, self-hosted and open, the owner), kept. */
+    private suspend fun newOffer(cloud: String, signUp: Boolean): KeptOffer {
+        val config = link.getJson(cloud + SignIn.WEB_CONFIG)
+        val (token, account) = when (val mode = SignIn.modeOf(config)) {
+            SignIn.Mode.Code -> {
+                _status.update { it.copy(codeOnly = true) }
+                throw Say("This server's sign-in cannot be done from the app. Pair with a code instead.")
+            }
+            SignIn.Mode.Open -> null to null
+            is SignIn.Mode.Oidc -> browserSignIn(mode, signUp)
+        }
+        val o = link.offer(cloud, token)
+        return KeptOffer(cloud, o.token, now() + o.expiresIn * 1000L, token, account).also { offer = it }
+    }
+
+    /** Signs in in the phone's browser (OpenID Connect, PKCE, back to the app's own scheme): the
+     *  person's access token and who they are. */
+    private suspend fun browserSignIn(mode: SignIn.Mode.Oidc, signUp: Boolean): Pair<String, Account> {
+        val cant = "Wysebee's sign-in could not be reached. Check your connection, then try again."
+        val discovery = try { link.getJson("${mode.issuer}.well-known/openid-configuration") } catch (e: IOException) { throw Say(cant) }
+        val (authorize, tokenEndpoint) = SignIn.endpointsOf(discovery) ?: throw Say(cant)
+        val pkce = SignIn.Pkce.new()
+        val st = SignIn.randomString(16)
+        val url = SignIn.authorizeUrl(authorize, mode.clientId, mode.audience, mode.connection, pkce.challenge, st, signUp, state.signedOut)
+            ?: throw Say(cant)
+        val answer = CompletableDeferred<SignIn.Back>()
+        waiting = st to answer
+        val back = try {
+            try {
+                openUrl(url)
+            } catch (e: Exception) {
+                throw Say("Your browser could not be opened: ${e.message ?: e.javaClass.simpleName}")
+            }
+            _status.update { it.copy(signingIn = true) }
+            withTimeoutOrNull(timing.signIn) { answer.await() } ?: throw Say("Signing in took too long. Try again.")
+        } finally {
+            waiting = null
+            _status.update { it.copy(signingIn = false) }
+        }
+        val code = when (back) {
+            is SignIn.Back.Code -> back.code
+            SignIn.Back.Cancelled -> throw Say("Signing in was cancelled.")
+            SignIn.Back.Failed -> throw Say("Signing in did not work. Try again.")
+        }
+        val tokens = link.token(tokenEndpoint, mode.clientId, code, pkce.verifier, SignIn.REDIRECT_URI)
+        return tokens.accessToken to SignIn.accountOf(tokens.idToken)
+    }
+
+    /** A pairing the cloud made, paired at once: the link into the state file. */
+    private fun keepPaired(id: String, cloud: String, agent: Pair<String, String>, account: Account?) {
+        try {
+            edit { it.copy(link = Link(id, cloud, agent.first, agent.second), pending = null, paused = false, account = account, signedOut = false) }
+        } catch (e: Exception) {
+            secrets.clear()
+            throw Say(KEEP_FAILED.format(e.message ?: e.javaClass.simpleName))
+        }
+        // Used: an offer pairs once.
+        offer = null
+        _status.update { it.copy(taken = null, message = null, codeOnly = false) }
+    }
+
+    /** A new secret, kept before the cloud hears of it: a phone that cannot keep it pairs nothing. */
+    private fun keepNewSecret(): String {
+        val secret = Secrets.newSecret()
+        try {
+            secrets.set(secret)
+        } catch (e: Exception) {
+            throw Say(KEEP_FAILED.format(e.message ?: e.javaClass.simpleName))
+        }
+        return secret
+    }
+
+    /** A name refused as one of the person's agents already, from the cloud's `name_taken`. */
+    private fun takenOf(typed: String, e: CloudRefusal): Taken? {
+        if (e.code != "name_taken") return null
+        val a = e.body.optJSONObject("agent") ?: return null
+        val handle = a.optString("name").ifEmpty { return null }
+        return Taken(typed, handle, a.optString("label").ifEmpty { handle }, e.body.optBoolean("reconnect", false), e.body.optBoolean("replace", false))
+    }
+
+    private fun checkedName(typed: String): String {
+        val name = typed.trim()
+        if (name.isEmpty() || name.length > 60 || name.any { it == '\n' || it == '\r' }) throw Say("Type a name for the agent: one line, at most 60 characters.")
+        return name
+    }
+
+    /** Runs a pairing step: its sentence for the person (said in the status too), or null. */
+    private suspend fun said(block: suspend () -> String?): String? {
+        _status.update { it.copy(busy = true) }
+        return try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Say) {
+            note(e.message)
+        } catch (e: SignedOut) {
+            note(e.message)
+        } catch (e: CloudRefusal) {
+            note(e.message)
+        } catch (e: IOException) {
+            note("Wysebee Cloud (${CloudAddress.host(cloudUrl())}) could not be reached: ${e.message ?: "no connection"}.")
+        } finally {
+            _status.update { it.copy(busy = false) }
+        }
+    }
+
+    /** Signs out here and tells the cloud (best effort): the agent stays in Wysebee, without a
+     *  phone. The next sign-in asks for the person again. */
     suspend fun unpair() {
         val l = state.link
         val secret = secrets.get()
         stopCalls(null)
         forget(null)
+        edit { it.copy(signedOut = true) }
         if (l != null && secret != null) runCatching { link.unpair(l.cloudUrl, l.id, secret) }
     }
 
@@ -218,10 +360,7 @@ class Agent(
     fun disallow(pkg: String) = edit { s -> s.copy(allowed = s.allowed.filter { it.pkg != pkg }) }
 
 
-    fun dismissMessage() = _status.update { it.copy(message = null, reconnect = null) }
-
-    /** Shows the person a sentence (one the window found, such as a scanner that would not open). */
-    fun say(message: String) { note(message) }
+    fun dismissMessage() = _status.update { it.copy(message = null) }
 
     // ---- the loop ----
 
@@ -326,8 +465,7 @@ class Agent(
 
     private fun forget(message: String?) {
         secrets.clear()
-        // The server stays: a new pairing goes to the same one unless the person changes it.
-        edit { it.copy(link = null, pending = null, paused = false, allowed = emptyList(), systemUi = false) }
+        edit { it.copy(link = null, pending = null, paused = false, allowed = emptyList(), systemUi = false, account = null) }
         _status.update { it.copy(connected = false, message = message) }
     }
 

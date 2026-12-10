@@ -25,12 +25,14 @@ data class State(
     /** The phone's System UI — the notification shade and quick settings — besides the apps
      *  (a switch of its own, off until the person turns it on). */
     val systemUi: Boolean = false,
-    /** The server the person chose to pair with, or null for this build's default.
-     *  A link and a pending pairing keep their own. */
-    val server: String? = null,
+    /** Who signed in to pair this phone (shown in the window), when it was paired by signing in. */
+    val account: Account? = null,
+    /** Signed out here: the next sign-in asks for the person again (`prompt=login`). */
+    val signedOut: Boolean = false,
 ) {
-    /** The server this phone is paired with, is pairing with, or would pair with. */
-    fun cloudUrl(default: String): String = link?.cloudUrl ?: pending?.cloudUrl ?: server ?: default
+    /** The server this phone is paired with, is pairing with, or would pair with: a link and a
+     *  pending pairing keep their own; else this build's. */
+    fun cloudUrl(default: String): String = link?.cloudUrl ?: pending?.cloudUrl ?: default
 
     fun mayOperate(pkg: String, own: String): Boolean =
         pkg != own && (allowed.any { it.pkg == pkg } || (systemUi && pkg == SYSTEM_UI))
@@ -47,7 +49,8 @@ data class State(
         }
         put("paused", paused)
         put("system_ui", systemUi)
-        server?.let { put("server", it) }
+        account?.let { put("account", JSONObject().put("name", it.name).put("email", it.email)) }
+        put("signed_out", signedOut)
         put("allowed", JSONArray().apply { allowed.forEach { put(JSONObject().put("package", it.pkg).put("label", it.label)) } })
     }
 
@@ -56,12 +59,15 @@ data class State(
             val p = o.optJSONObject("pending")
             val l = o.optJSONObject("link")
             val a = o.optJSONArray("allowed") ?: JSONArray()
+            val who = o.optJSONObject("account")
             return State(
                 pending = p?.let { Pending(it.getString("id"), it.getString("code"), it.getLong("expires_at"), it.getString("name"), it.getString("cloud_url")) },
                 link = l?.let { Link(it.getString("id"), it.getString("cloud_url"), it.getString("agent_name"), it.getString("agent_label")) },
                 paused = o.optBoolean("paused", false),
                 systemUi = o.optBoolean("system_ui", false),
-                server = CloudAddress.normalize(o.optString("server").ifEmpty { null }),
+                // `server` (2026-11: a server the person typed) is no more: the build's own.
+                account = who?.let { Account(it.optString("name"), it.optString("email")) },
+                signedOut = o.optBoolean("signed_out", false),
                 // `allow_all` (an "Every app" switch in early builds) is no more: only apps listed.
                 allowed = (0 until a.length()).mapNotNull { i ->
                     a.optJSONObject(i)?.let { e -> e.optString("package").takeIf(String::isNotEmpty)?.let { AllowedApp(it, e.optString("label").ifEmpty { it }) } }

@@ -29,6 +29,17 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Signing in: the browser hands Wysebee's answer back here (the Auth0 application's
+                 Allowed Callback URL, core/SignIn.REDIRECT_URI). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="com.wysebee.android"
+                    android:host="auth.wysebee.com"
+                    android:path="/android/com.wysebee.android/callback" />
+            </intent-filter>
         </activity>
 
         <!-- The hands and eyes: only while the person turned it on in Settings > Accessibility. -->

@@ -80,11 +80,6 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    // Scans Wysebee's pairing QR code with Google Play services' own camera screen: no camera
-    // permission here, and no picture of anything reaches this app, only the code's text.
-    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
-    // ModuleInstall: ask Play services to fetch the scanner before the first scan needs it.
-    implementation("com.google.android.gms:play-services-base:18.5.0")
 
     testImplementation("junit:junit:4.13.2")
     // The real org.json: Android's is a stub on the JVM.
