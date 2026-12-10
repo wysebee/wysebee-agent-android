@@ -24,12 +24,22 @@ sibling of `wysebee-agent-osx` (read its CLAUDE.md: the same rules apply where t
 - **Tests inject everything**: the phone (`Device`, `UiNode`: `FakeDevice`, `FakeNode`), the
   secret store (`MemorySecrets`), the cloud (`FakeCloud`, MockWebServer on 127.0.0.1), the
   state file (a temporary folder). No test reaches the internet or a real phone.
-- **The server**: every build starts on `https://app.wysebee.com` (`DEFAULT_CLOUD_URL`); the person may type another
-  under Server before pairing (`Agent.setServer`, `State.server`), and a scanned QR code pairs
-  with the cloud it names (`Agent.scan`, then `pairScanned` with the name), shown first, with a
-  warning when it is not Wysebee's own, beside the account that showed it (`LinkClient.previewOffer`,
-  the cloud's `POST /offers/preview`: name and email, for the person to confirm it is theirs).
-  https only (`CloudAddress`). A link and a pending pairing keep their own server.
+- **The person signs in to pair** (`core/SignIn.kt`, `Agent.signIn`; the Mac app's sign-in):
+  the phone's browser, as Wysebee Agent for Android's own Auth0 Native application — its client
+  id read from the cloud's web config (`auth.android_client_id`), **never written here, and no
+  client secret** (PKCE) — back to the app's own scheme (`SignIn.REDIRECT_URI`, the
+  manifest's filter, `MainActivity.signInAnswer`), then `POST /offers` as the person and
+  `/start` with the offer: paired at once, as a new agent. **The access token is kept in memory
+  only** (`KeptOffer`), until the pairing is made or the offer runs out; the state file holds
+  who signed in (`State.account`), never a token. A name already the person's is asked about
+  (`Status.taken`): "Use …" (no device on it) or "Move it to this phone" (`replace`: the other
+  device is unpaired) — a code started here and claimed as the person (`/claim` with
+  `reconnect`). Unpair is **Sign out**; the next sign-in asks for the person again
+  (`State.signedOut`, `prompt=login`). A cloud whose sign-in the app cannot do pairs with a
+  code (`Status.codeOnly`, `Agent.startPairing`).
+- **The server is the build's** (`DEFAULT_CLOUD_URL`, `https://app.wysebee.com`): the window
+  has no way to change it, and a server an older version saved in the state file is ignored.
+  A link and a pending pairing keep their own.
 - **Do not bump the version unless asked.** It lives in `app/build.gradle.kts` only; releases
   are made outside this repository.
 
@@ -39,26 +49,29 @@ sibling of `wysebee-agent-osx` (read its CLAUDE.md: the same rules apply where t
 app/src/main/java/com/wysebee/agent/android/
   core/          plain Kotlin, no Android class: everything testable on the JVM
     Secrets.kt   SecretStore, MemorySecrets, the secret and its SHA-256
-    State.kt     State (the file: link, pending, paused, allowed apps), StateStore (atomic writes)
-    LinkClient.kt the protocol's HTTP calls: start (with a QR code's offer, or not), poll,
-                 result, unpair
-    PairingQr.kt the pairing QR code Wysebee shows: its offer, and the cloud that showed it
-    CloudAddress.kt a server's address: https://host[:port], https only
+    State.kt     State (the file: link, pending, paused, allowed apps, who signed in),
+                 StateStore (atomic writes)
+    LinkClient.kt the protocol's HTTP calls: start (with a sign-in's offer, or not), poll,
+                 result, unpair; signing in's: getJson, token, offer, claim
+    SignIn.kt    signing in: modeOf (the web config), endpointsOf, Pkce, authorizeUrl, codeOf
+                 (the callback), accountOf (the ID token)
+    CloudAddress.kt a server's host, for saying it
     Device.kt    Device and UiNode: the phone as the ops see it
     Snapshot.kt  the screen as text with refs
     Sensitive.kt the apps never screenshotted: banking, payment, investing, password
     Ops.kt       every op: the gates (paused, service, allowed app, own app, password), then the act
-    Agent.kt     the server, pairing (scan first, name after; or a code), the poll loop, calls
-                 beside it, pause, allow, unpair
+    Agent.kt     pairing (sign in, a taken name's reconnect, or a code), the poll loop, calls
+                 beside it, pause, allow, sign out (unpair)
   device/        the Android side
     AgentAccessibilityService.kt  Device over AccessibilityService (gestures, global actions,
                  takeScreenshot, windows); AndroidNode.kt  UiNode over AccessibilityNodeInfo;
     KeystoreSecrets.kt
-  AgentApp.kt    holds the Agent and runs its loop while the process lives
-  ui/MainActivity.kt  the window (Compose): service state, pairing, pause, apps (a picker with a
-                 checkbox each), the cloud it uses
+  AgentApp.kt    holds the Agent and runs its loop while the process lives; opens the browser
+  ui/MainActivity.kt  the window (Compose): service state, signing in, pause, apps (a picker
+                 with a checkbox each), the cloud it uses; takes the sign-in's callback
 scripts/         build.sh [dev|release], install.sh [dev] (installs a build already made)
-app/src/test/    FakeDevice / FakeNode (Fakes.kt), FakeCloud (AgentTest.kt), Ops, Snapshot, State tests
+app/src/test/    FakeDevice / FakeNode (Fakes.kt), FakeCloud with its fake Auth0 and FakeBrowser
+                 (AgentTest.kt), SignIn, Ops, Snapshot, State tests
 ```
 
 ## How the pieces behave (and why)
@@ -78,7 +91,10 @@ app/src/test/    FakeDevice / FakeNode (Fakes.kt), FakeCloud (AgentTest.kt), Ops
   refuses it but moves focus on tap gets the text typed into the newly focused field.
 - **Settling**: after an op, wait until 300 ms pass with no accessibility event (at most 2 s,
   4 s after a launch), so the next snapshot reads the new screen.
-- **401 forgets everything** (link, secret, allowed apps, pause): a new pairing is a new agent.
+- **401 forgets everything** (link, secret, allowed apps, pause, who signed in): a new pairing
+  is a new agent.
+- **Both builds catch the same callback** (`com.wysebee.android://…`): with the dev and the
+  release app on one phone, Android may ask which one opens it; pick the one signing in.
 
 ## Known limits
 

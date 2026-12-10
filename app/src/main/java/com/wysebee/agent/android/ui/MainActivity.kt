@@ -1,6 +1,5 @@
 package com.wysebee.agent.android.ui
 
-import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
@@ -45,7 +44,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
@@ -58,21 +56,12 @@ import com.wysebee.agent.android.AgentApp
 import com.wysebee.agent.android.R
 import com.wysebee.agent.android.core.Agent
 import com.wysebee.agent.android.core.App
-import com.wysebee.agent.android.core.CloudAddress
-import com.wysebee.agent.android.core.Reconnect
-import com.wysebee.agent.android.core.Scanned
 import com.wysebee.agent.android.core.Sensitive
+import com.wysebee.agent.android.core.Status
+import com.wysebee.agent.android.core.Taken
 import com.wysebee.agent.android.device.AgentAccessibilityService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
-import com.google.android.gms.common.moduleinstall.ModuleInstall
-import com.google.android.gms.common.moduleinstall.ModuleInstallRequest
-import com.google.mlkit.common.MlKitException
-import com.google.mlkit.vision.barcode.common.Barcode
-import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
-import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
-import kotlin.coroutines.resume
 import kotlinx.coroutines.withContext
 
 private val Purple = Color(0xFF7B5CD6)
@@ -81,12 +70,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = application as AgentApp
-        // Play services downloads its QR code scanner on first use, so a first scan would fail
-        // while it does: ask for it now, while the phone is not paired yet. Nothing if it is there.
-        if (app.agent.state.link == null) {
-            val scanner = GmsBarcodeScanning.getClient(this)
-            runCatching { ModuleInstall.getClient(this).installModules(ModuleInstallRequest.newBuilder().addApi(scanner).build()) }
-        }
+        signInAnswer(intent)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Purple, background = Color(0xFF15121C), surface = Color(0xFF1F1A2A))) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -94,6 +78,19 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    // The browser hands the sign-in back here (the manifest's callback; the activity is
+    // singleTask, so an open window gets it as a new intent).
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        signInAnswer(intent)
+    }
+
+    private fun signInAnswer(intent: Intent?) {
+        val uri = intent?.takeIf { it.action == Intent.ACTION_VIEW }?.dataString ?: return
+        (application as AgentApp).agent.signInAnswer(uri)
+        setIntent(Intent(this, MainActivity::class.java))
     }
 }
 
@@ -139,11 +136,7 @@ private fun Screen(app: AgentApp, openAccessibility: () -> Unit) {
                 Text("For a new agent named \"${s.pending.name}\". The code works for 10 minutes.", color = Color.LightGray, fontSize = 13.sp)
                 OutlinedButton(onClick = agent::cancelPairing) { Text("Cancel") }
             }
-            status.scanned != null -> Scanned(agent, status.scanned!!, status.busy, status.reconnect)
-            else -> {
-                Unpaired(agent, status.busy)
-                Server(agent)
-            }
+            else -> Unpaired(agent, status)
         }
 
         if (s.link != null) Apps(app, agent)
@@ -163,140 +156,60 @@ private fun Section(title: String, content: @Composable () -> Unit) {
     }
 }
 
-/** Not paired: scan Wysebee's QR code (no name needed yet), or type a name and pair with a code. */
+/** Not paired: type a name for this phone's agent, and sign in (or sign up) in the browser —
+ *  no code to type. A name already the person's asks what to do; a server whose sign-in the app
+ *  cannot do pairs with a code. */
 @Composable
-private fun Unpaired(agent: Agent, busy: Boolean) {
-    val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-    var name by remember { mutableStateOf("") }
-    Section("Pair with Wysebee") {
-        Text("In Wysebee, open Your devices › Pair a device › Android phone, and scan the QR code it shows.", fontSize = 14.sp)
-        Button(enabled = !busy, onClick = {
-            scope.launch {
-                when (val scanned = scanQr(context)) {
-                    is Scan.Read -> agent.scan(scanned.text)
-                    is Scan.Failed -> agent.say(scanned.why)
-                    Scan.Cancelled -> {}
-                }
-            }
-        }) { Text("Scan QR code") }
-        Text("Or pair with a code: type a name for a new agent, tap Pair with a code, and type the code this phone shows in Wysebee.", color = Color.LightGray, fontSize = 13.sp)
-        OutlinedTextField(name, { name = it.take(60) }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Agent name") })
-        OutlinedButton(enabled = !busy && name.isNotBlank(), onClick = { scope.launch { agent.startPairing(name) } }) {
-            Text(if (busy) "Pairing…" else "Pair with a code")
-        }
-    }
-}
-
-/** A QR code scanned: the server it pairs with, said plainly, and the agent's name to type. */
-@Composable
-private fun Scanned(agent: Agent, scanned: Scanned, busy: Boolean, reconnect: Reconnect?) {
+private fun Unpaired(agent: Agent, status: Status) {
     val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf("") }
-    Section("Pair with ${CloudAddress.host(scanned.cloud)}") {
-        Text("Server: ${scanned.cloud}", fontSize = 14.sp, fontFamily = FontFamily.Monospace)
-        // Whose QR code it is, for the person to check it is their own account.
-        val account = scanned.account
-        Column(
-            Modifier.fillMaxWidth().background(Color(0xFF2A2338), RoundedCornerShape(8.dp)).padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            Text("Wysebee account", color = Color.LightGray, fontSize = 12.sp)
-            when {
-                account == null -> Text("This server did not say whose QR code this is.", color = Color(0xFFE0A050), fontSize = 14.sp)
-                account.name.isEmpty() && account.email.isEmpty() -> Text("Wysebee does not know this account's name yet.", fontSize = 14.sp)
-                else -> {
-                    if (account.name.isNotEmpty()) Text(account.name, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                    if (account.email.isNotEmpty()) Text(account.email, fontSize = 14.sp)
+    val busy = status.busy
+    Section("Sign in to Wysebee") {
+        val taken = status.taken
+        when {
+            status.signingIn -> {
+                Text("Finish signing in in your browser. This phone pairs by itself once you are signed in.", fontSize = 14.sp)
+                OutlinedButton(onClick = agent::cancelSignIn) { Text("Cancel") }
+            }
+            taken != null -> Taken(agent, taken, busy)
+            else -> {
+                Text("Sign in, or create a free account, and this phone pairs with your Wysebee account as an agent of its own. Only that agent operates this phone, in the apps you allow here.", fontSize = 14.sp)
+                OutlinedTextField(name, { name = it.take(60) }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Name this phone's agent") }, placeholder = { Text("My phone") })
+                if (status.codeOnly) {
+                    Text("This server does not offer sign-in from the app. Pair with a code instead: you type it in Wysebee, under Devices.", color = Color.LightGray, fontSize = 13.sp)
+                    Button(enabled = !busy && name.isNotBlank(), onClick = { scope.launch { agent.startPairing(name) } }) {
+                        Text(if (busy) "Pairing…" else "Pair with a code")
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(enabled = !busy && name.isNotBlank(), onClick = { scope.launch { agent.signIn(name) } }) { Text(if (busy) "Signing in…" else "Sign in") }
+                        OutlinedButton(enabled = !busy && name.isNotBlank(), onClick = { scope.launch { agent.signIn(name, signUp = true) } }) { Text("Sign up") }
+                    }
+                    Text("Your browser opens Wysebee's sign-in. Signed out before? Type the same name to use that agent again.", color = Color.LightGray, fontSize = 13.sp)
                 }
             }
-        }
-        Text("Pair only if this is your account: its agent will see and operate the apps you allow here.", color = Color.LightGray, fontSize = 13.sp)
-        if (scanned.cloud != agent.defaultCloud) {
-            Text(
-                "This is not Wysebee's own server. Pair only with a server you trust.",
-                color = Color(0xFFE0A050), fontSize = 13.sp,
-            )
-        }
-        Text("Type a name for the agent that will use this phone.", fontSize = 14.sp)
-        OutlinedTextField(name, { name = it.take(60) }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Agent name") })
-        if (reconnect != null) {
-            // The name is taken by an agent of this kind with no phone now.
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(enabled = !busy, onClick = { scope.launch { agent.reconnect() } }) { Text("Reconnect to ${reconnect.agentLabel}") }
-                OutlinedButton(enabled = !busy, onClick = agent::declineReconnect) { Text("Use another name") }
-            }
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(enabled = !busy && name.isNotBlank(), onClick = { scope.launch { agent.pairScanned(name) } }) {
-                Text(if (busy) "Pairing…" else "Pair")
-            }
-            OutlinedButton(enabled = !busy, onClick = agent::cancelScan) { Text("Cancel") }
         }
     }
 }
 
-/** The server this phone pairs with: Wysebee's own unless the person types another. */
+/** The name typed is one of the person's agents already: use it (no device on it now), take it
+ *  over (another device has it: that one is unpaired), or type another name. */
 @Composable
-private fun Server(agent: Agent) {
-    val s by agent.status.collectAsStateWithLifecycle()
-    var editing by remember { mutableStateOf(false) }
-    // From the state collected here, so the line follows every change.
-    val url = s.state.cloudUrl(agent.defaultCloud)
-    Section("Server") {
-        Text(url, fontSize = 14.sp, fontFamily = FontFamily.Monospace)
-        if (s.state.server != null) Text("Not Wysebee's own server (${agent.defaultCloud}).", color = Color(0xFFE0A050), fontSize = 13.sp)
-        Text("Scanning a QR code pairs with the server that shows it.", color = Color.LightGray, fontSize = 13.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(onClick = { editing = true }) { Text("Change server") }
-            if (s.state.server != null) TextButton(onClick = agent::resetServer) { Text("Use Wysebee's") }
+private fun Taken(agent: Agent, taken: Taken, busy: Boolean) {
+    val scope = rememberCoroutineScope()
+    val who = "${taken.agentLabel} (@${taken.agentName})"
+    when {
+        taken.reconnect -> {
+            Text("You already have an agent called $who, with no device on it now. Use it on this phone? It keeps its chats, settings and tools.", fontSize = 14.sp)
+            Button(enabled = !busy, onClick = { scope.launch { agent.reconnect() } }) { Text("Use \"${taken.agentLabel}\"") }
         }
-    }
-    if (editing) {
-        var typed by remember { mutableStateOf(url) }
-        var error by remember { mutableStateOf<String?>(null) }
-        AlertDialog(
-            onDismissRequest = { editing = false },
-            title = { Text("Server") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("The Wysebee Cloud this phone pairs with, an https address.", fontSize = 14.sp)
-                    OutlinedTextField(typed, { typed = it.trim(); error = null }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Address") }, isError = error != null)
-                    error?.let { Text(it, color = Color(0xFFE0A050), fontSize = 13.sp) }
-                }
-            },
-            confirmButton = { TextButton(onClick = { error = agent.setServer(typed); if (error == null) editing = false }) { Text("Save") } },
-            dismissButton = { TextButton(onClick = { editing = false }) { Text("Cancel") } },
-        )
-    }
-}
-
-private sealed interface Scan {
-    data class Read(val text: String?) : Scan
-    data class Failed(val why: String) : Scan
-    data object Cancelled : Scan
-}
-
-/** Google Play services' QR code scanner: its own camera screen, QR codes only. */
-private suspend fun scanQr(context: Context): Scan = suspendCancellableCoroutine { cont ->
-    val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
-    GmsBarcodeScanning.getClient(context, options).startScan()
-        .addOnSuccessListener { if (cont.isActive) cont.resume(Scan.Read(it.rawValue)) }
-        .addOnCanceledListener { if (cont.isActive) cont.resume(Scan.Cancelled) }
-        .addOnFailureListener {
-            if (!cont.isActive) return@addOnFailureListener
-            cont.resume(
-                when ((it as? MlKitException)?.errorCode) {
-                    MlKitException.CODE_SCANNER_CANCELLED -> Scan.Cancelled
-                    // Play services fetches the scanner on first use (asked for when the app opened).
-                    MlKitException.UNAVAILABLE, MlKitException.CODE_SCANNER_UNAVAILABLE ->
-                        Scan.Failed("Google Play services is still downloading its QR code scanner. Try again in a minute, or pair with a code.")
-                    MlKitException.CODE_SCANNER_GOOGLE_PLAY_SERVICES_VERSION_TOO_OLD ->
-                        Scan.Failed("Google Play services is too old for the QR code scanner: update it from the Play Store, or tap Pair with a code.")
-                    else -> Scan.Failed("The QR code scanner could not open (${it.message ?: "Google Play services"}). Tap Pair with a code instead.")
-                },
-            )
+        taken.replace -> {
+            Text("$who is on another device now. Continuing unpairs that device and moves the agent to this phone, with its chats, settings and tools.", fontSize = 14.sp)
+            Button(enabled = !busy, onClick = { scope.launch { agent.reconnect(replace = true) } }) { Text("Move it to this phone") }
         }
+        else -> Text("You already have an agent called $who. Type another name for this phone's agent.", fontSize = 14.sp)
+    }
+    OutlinedButton(enabled = !busy, onClick = agent::declineTaken) { Text("Use another name") }
 }
 
 @Composable
@@ -307,19 +220,20 @@ private fun Paired(agent: Agent, connected: Boolean) {
     var confirm by remember { mutableStateOf(false) }
     Section("Paired") {
         Text("@${link.agentName} — ${link.agentLabel}", fontSize = 15.sp)
+        s.state.account?.let { a -> a.email.ifEmpty { a.name }.takeIf { it.isNotEmpty() }?.let { Text("Signed in as $it", color = Color.LightGray, fontSize = 13.sp) } }
         Text(if (connected) "Connected to Wysebee" else "Not connected — trying again", color = if (connected) Color(0xFF7BD88F) else Color(0xFFE0A050), fontSize = 13.sp)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Let Wysebee operate this phone", Modifier.weight(1f), fontSize = 14.sp)
             Switch(checked = !s.state.paused, onCheckedChange = { agent.setPaused(!it) })
         }
-        OutlinedButton(onClick = { confirm = true }) { Text("Unpair") }
+        OutlinedButton(onClick = { confirm = true }) { Text("Sign out…") }
     }
     if (confirm) AlertDialog(
         onDismissRequest = { confirm = false },
-        title = { Text("Unpair this phone?") },
-        text = { Text("@${link.agentName} stays in Wysebee, without a phone. The apps you allowed are forgotten.") },
-        confirmButton = { TextButton(onClick = { confirm = false; scope.launch { agent.unpair() } }) { Text("Unpair") } },
-        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+        title = { Text("Sign out on this phone?") },
+        text = { Text("It is unpaired from @${link.agentName}, which stays in Wysebee with its chats, settings and tools: sign in again with the same name to use it again. The apps you allowed here are forgotten.") },
+        confirmButton = { TextButton(onClick = { confirm = false; scope.launch { agent.unpair() } }) { Text("Sign out") } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Stay signed in") } },
     )
 }
 
